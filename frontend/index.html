@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Karaoke Track Maker</title>
+  <style>
+    :root {
+      --bg: #0b0d14;
+      --card: #141824;
+      --card-2: #1b2030;
+      --border: #283046;
+      --text: #f3f5f9;
+      --muted: #98a2b3;
+      --accent: #7c5cff;
+      --accent-2: #22d3ee;
+      --success: #10b981;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #171b2d 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 32px 16px;
+    }
+    .container {
+      width: 100%;
+      max-width: 780px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid;
+      place-items: center;
+      font-size: 22px;
+      box-shadow: 0 8px 24px rgba(124, 92, 255, 0.35);
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.5rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .pill {
+      font-size: 0.78rem;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ready {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.1);
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    }
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 14px;
+      padding: 36px 20px;
+      text-align: center;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      background: rgba(255, 255, 255, 0.01);
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(124, 92, 255, 0.07);
+    }
+    .dropzone .icon { font-size: 36px; margin-bottom: 8px; }
+    .dropzone .title { font-weight: 600; font-size: 1.05rem; }
+    .dropzone .hint { color: var(--muted); font-size: 0.85rem; margin-top: 6px; }
+    .file-selected {
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--card-2);
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.9rem;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+      margin-top: 20px;
+    }
+    .field label {
+      display: block;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 500;
+    }
+    select, input[type="range"] {
+      width: 100%;
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.92rem;
+      outline: none;
+    }
+    input[type="range"] {
+      padding: 0;
+      height: 38px;
+      accent-color: var(--accent);
+    }
+    .btn {
+      width: 100%;
+      margin-top: 20px;
+      padding: 14px 20px;
+      border: none;
+      border-radius: 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: white;
+      background: linear-gradient(135deg, var(--accent), #5b3df5);
+      transition: transform 0.1s ease, opacity 0.2s ease;
+    }
+    .btn:hover:not(:disabled) { transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .progress-wrap {
+      display: none;
+      margin-top: 20px;
+    }
+    .progress-bar-bg {
+      height: 10px;
+      background: var(--card-2);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.25s ease;
+    }
+    .progress-text {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-top: 8px;
+    }
+    .error-box {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+      font-size: 0.9rem;
+    }
+    .results-card { display: none; }
+    .stem-tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      flex: 1;
+      min-width: 140px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: rgba(124, 92, 255, 0.18);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    audio {
+      width: 100%;
+      margin: 8px 0 18px;
+      border-radius: 8px;
+    }
+    .download-row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .dl-btn {
+      flex: 1;
+      min-width: 200px;
+      text-align: center;
+      text-decoration: none;
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    .dl-primary {
+      background: var(--success);
+      color: #042f2e;
+    }
+    .dl-secondary {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .note {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 12px;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">🎤</div>
+        <div>
+          <h1>Karaoke Track Maker</h1>
+          <p class="subtitle">Remove singer vocals and keep the full instrumental</p>
+        </div>
+      </div>
+      <div id="engineBadge" class="pill">Checking engine...</div>
+    </header>
+
+    <div class="card">
+      <div id="dropzone" class="dropzone">
+        <div class="icon">🎵</div>
+        <div class="title">Drop your song here, or click to browse</div>
+        <div class="hint">Supports MP3, WAV, FLAC, M4A, OGG, AAC</div>
+        <input id="fileInput" type="file" accept="audio/*,video/*" hidden />
+      </div>
+
+      <div id="fileSelected" class="file-selected">
+        <span id="fileName">song.mp3</span>
+        <span id="fileSize" style="color: var(--muted);">0 MB</span>
+      </div>
+
+      <div class="controls">
+        <div class="field">
+          <label for="modeSelect">Separation Mode</label>
+          <select id="modeSelect">
+            <option value="auto">Auto (Best Available)</option>
+            <option value="fast">Fast DSP (Instant)</option>
+            <option value="ai">AI Studio (Demucs)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="formatSelect">Output Format</label>
+          <select id="formatSelect">
+            <option value="mp3">MP3 (320 kbps)</option>
+            <option value="wav">WAV (Lossless)</option>
+          </select>
+        </div>
+        <div class="field" id="strengthField">
+          <label for="strengthRange">Vocal Cut Strength: <span id="strengthVal">92%</span></label>
+          <input id="strengthRange" type="range" min="0.4" max="1.0" step="0.02" value="0.92" />
+        </div>
+      </div>
+
+      <button id="processBtn" class="btn" disabled>Make Karaoke Track</button>
+
+      <div id="progressWrap" class="progress-wrap">
+        <div class="progress-bar-bg">
+          <div id="progressFill" class="progress-bar-fill"></div>
+        </div>
+        <div class="progress-text">
+          <span id="progressMsg">Starting...</span>
+          <span id="progressPct">0%</span>
+        </div>
+      </div>
+
+      <div id="errorBox" class="error-box"></div>
+    </div>
+
+    <div id="resultsCard" class="card results-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+        <strong style="font-size:1.05rem;">Preview &amp; Download</strong>
+        <span id="resultMeta" class="pill ready">Ready</span>
+      </div>
+
+      <div class="stem-tabs">
+        <button class="tab-btn active" data-stem="instrumental">🎹 Instrumental (Karaoke)</button>
+        <button class="tab-btn" data-stem="original">🎧 Original Song</button>
+        <button class="tab-btn" data-stem="vocals">🎤 Vocals Only</button>
+      </div>
+
+      <audio id="audioPlayer" controls></audio>
+
+      <div class="download-row">
+        <a id="dlInstrumental" class="dl-btn dl-primary" href="#" download>⬇ Download Karaoke Track</a>
+        <a id="dlVocals" class="dl-btn dl-secondary" href="#" download>⬇ Download Vocals Stem</a>
+      </div>
+
+      <p id="aiHint" class="note" style="display:none;"></p>
+    </div>
+  </div>
+
+  <script>
+    const dropzone = document.getElementById("dropzone");
+    const fileInput = document.getElementById("fileInput");
+    const fileSelected = document.getElementById("fileSelected");
+    const fileNameEl = document.getElementById("fileName");
+    const fileSizeEl = document.getElementById("fileSize");
+    const modeSelect = document.getElementById("modeSelect");
+    const formatSelect = document.getElementById("formatSelect");
+    const strengthRange = document.getElementById("strengthRange");
+    const strengthVal = document.getElementById("strengthVal");
+    const processBtn = document.getElementById("processBtn");
+    const progressWrap = document.getElementById("progressWrap");
+    const progressFill = document.getElementById("progressFill");
+    const progressMsg = document.getElementById("progressMsg");
+    const progressPct = document.getElementById("progressPct");
+    const errorBox = document.getElementById("errorBox");
+    const resultsCard = document.getElementById("resultsCard");
+    const resultMeta = document.getElementById("resultMeta");
+    const audioPlayer = document.getElementById("audioPlayer");
+    const dlInstrumental = document.getElementById("dlInstrumental");
+    const dlVocals = document.getElementById("dlVocals");
+    const engineBadge = document.getElementById("engineBadge");
+    const aiHint = document.getElementById("aiHint");
+    const tabBtns = document.querySelectorAll(".tab-btn");
+
+    let selectedFile = null;
+    let currentUrls = null;
+    let activeStem = "instrumental";
+    let demucsAvailable = false;
+
+    async function loadCapabilities() {
+      try {
+        const res = await fetch("/api/capabilities");
+        const data = await res.json();
+        demucsAvailable = !!data.demucs_available;
+        if (demucsAvailable) {
+          engineBadge.textContent = "AI Studio (Demucs) + Fast DSP Ready";
+          engineBadge.classList.add("ready");
+        } else {
+          engineBadge.textContent = "Fast DSP Ready (AI Studio optional)";
+          engineBadge.classList.add("ready");
+          const aiOpt = modeSelect.querySelector('option[value="ai"]');
+          aiOpt.textContent = "AI Studio (Not installed - run Install_AI_Engine.bat)";
+          aiOpt.disabled = true;
+        }
+      } catch {
+        engineBadge.textContent = "Server Offline";
+      }
+    }
+    loadCapabilities();
+
+    strengthRange.addEventListener("input", () => {
+      strengthVal.textContent = Math.round(parseFloat(strengthRange.value) * 100) + "%";
+    });
+
+    function setFile(file) {
+      if (!file) return;
+      selectedFile = file;
+      fileNameEl.textContent = file.name;
+      fileSizeEl.textContent = (file.size / (1024 * 1024)).toFixed(2) + " MB";
+      fileSelected.style.display = "flex";
+      processBtn.disabled = false;
+      errorBox.style.display = "none";
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", (e) => setFile(e.target.files[0]));
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]);
+    });
+
+    processBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      processBtn.disabled = true;
+      errorBox.style.display = "none";
+      resultsCard.style.display = "none";
+      progressWrap.style.display = "block";
+      progressFill.style.width = "5%";
+      progressMsg.textContent = "Uploading song...";
+      progressPct.textContent = "5%";
+
+      const form = new FormData();
+      form.append("file", selectedFile);
+      form.append("mode", modeSelect.value);
+      form.append("output_format", formatSelect.value);
+      form.append("strength", strengthRange.value);
+
+      try {
+        const res = await fetch("/api/process", { method: "POST", body: form });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Upload failed");
+        pollJob(data.job_id);
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+
+    async function pollJob(jobId) {
+      try {
+        const res = await fetch(`/api/jobs/${jobId}`);
+        const job = await res.json();
+        if (!res.ok) throw new Error(job.error || "Job check failed");
+
+        progressFill.style.width = `${job.progress}%`;
+        progressMsg.textContent = job.message || "Processing...";
+        progressPct.textContent = `${job.progress}%`;
+
+        if (job.status === "done") {
+          showResults(job);
+          processBtn.disabled = false;
+        } else if (job.status === "error") {
+          showError(job.message || "Separation failed.");
+        } else {
+          setTimeout(() => pollJob(jobId), 600);
+        }
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+      processBtn.disabled = false;
+    }
+
+    function showResults(job) {
+      currentUrls = job.urls;
+      activeStem = "instrumental";
+      tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.stem === "instrumental"));
+
+      audioPlayer.src = currentUrls.instrumental;
+      dlInstrumental.href = `${currentUrls.instrumental}?download=1`;
+      dlVocals.href = `${currentUrls.vocals}?download=1`;
+
+      const engineLabel = job.engine === "demucs_htdemucs" ? "AI Studio (Demucs)" : "Fast DSP";
+      resultMeta.textContent = `${engineLabel} • ${job.duration_sec}s`;
+
+      if (job.engine !== "demucs_htdemucs" && !demucsAvailable) {
+        aiHint.style.display = "block";
+        aiHint.textContent =
+          "Tip: Fast DSP removes center-panned vocals instantly. For songs with heavy stereo reverb or backing vocals, run Install_AI_Engine.bat to enable AI Studio (Demucs) mode.";
+      } else {
+        aiHint.style.display = "none";
+      }
+
+      resultsCard.style.display = "block";
+    }
+
+    tabBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!currentUrls) return;
+        const stem = btn.dataset.stem;
+        if (stem === activeStem) return;
+
+        const wasPlaying = !audioPlayer.paused;
+        const currentTime = audioPlayer.currentTime || 0;
+        activeStem = stem;
+        tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.stem === stem));
+
+        audioPlayer.src = currentUrls[stem];
+        audioPlayer.addEventListener(
+          "loadedmetadata",
+          () => {
+            audioPlayer.currentTime = Math.min(currentTime, audioPlayer.duration || currentTime);
+            if (wasPlaying) audioPlayer.play().catch(() => {});
+          },
+          { once: true }
+        );
+      });
+    });
+  </script>
+</body>
+</html>
