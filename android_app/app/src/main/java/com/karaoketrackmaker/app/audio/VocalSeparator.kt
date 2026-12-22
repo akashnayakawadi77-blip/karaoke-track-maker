@@ -2,6 +2,7 @@ package com.karaoketrackmaker.app.audio
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -9,8 +10,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -20,22 +23,25 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
 
-data class DecodedAudio(
-    val left: FloatArray,
-    val right: FloatArray,
-    val sampleRate: Int
-)
-
 data class SeparationResult(
     val instrumentalFile: File,
     val vocalsFile: File,
     val durationSec: Int
 )
 
+private data class DecodedFileInfo(
+    val rawFile: File,
+    val sampleRate: Int,
+    val totalFrames: Int
+)
+
 object VocalSeparator {
 
     private const val N_FFT = 4096
     private const val HOP = 1024
+    private const val PAD = N_FFT / 2
+    private const val RING_SIZE = 8192
+    private const val RING_MASK = RING_SIZE - 1
 
     fun separate(
         context: Context,
@@ -46,42 +52,87 @@ object VocalSeparator {
         onProgress: (Int, String) -> Unit
     ): SeparationResult {
         outputDir.mkdirs()
-        onProgress(5, "Decoding audio file...")
-        val decoded = decodeUriToStereoPcm(context, sourceUri) { pct ->
-            onProgress(5 + (pct * 0.25f).toInt(), "Decoding audio file...")
+        var lastReportedPct = -1
+        fun report(pct: Int, msg: String) {
+            val clamped = pct.coerceIn(0, 100)
+            if (clamped != lastReportedPct) {
+                lastReportedPct = clamped
+                onProgress(clamped, msg)
+            }
         }
 
-        val nSamples = decoded.left.size
-        if (nSamples == 0) {
+        report(5, "Decoding audio file...")
+        val rawPcmFile = File(outputDir, "decoded_stereo.pcm")
+        val decoded = decodeUriToRawStereoFile(context, sourceUri, rawPcmFile) { pct ->
+            report(5 + (pct * 0.25f).toInt(), "Decoding audio file...")
+        }
+
+        val nSamples = decoded.totalFrames
+        if (nSamples <= 0) {
+            rawPcmFile.delete()
             throw IllegalStateException("Could not decode any audio samples from this file.")
         }
 
-        onProgress(30, "Removing singer vocals...")
-        val mid = FloatArray(nSamples) { i -> 0.5f * (decoded.left[i] + decoded.right[i]) }
-        val side = FloatArray(nSamples) { i -> 0.5f * (decoded.left[i] - decoded.right[i]) }
+        report(30, "Removing singer vocals...")
 
+        val safeBase = baseName.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifEmpty { "song" }
+        val instFile = File(outputDir, "${safeBase}_karaoke.wav")
+        val vocFile = File(outputDir, "${safeBase}_vocals.wav")
+
+        try {
+            processStreamingStft(
+                rawFile = decoded.rawFile,
+                nSamples = nSamples,
+                sampleRate = decoded.sampleRate,
+                strength = strength,
+                instFile = instFile,
+                vocFile = vocFile
+            ) { pct ->
+                report(30 + (pct * 0.68f).toInt(), "Removing singer vocals...")
+            }
+        } finally {
+            rawPcmFile.delete()
+        }
+
+        report(100, "Karaoke track ready!")
+        return SeparationResult(
+            instrumentalFile = instFile,
+            vocalsFile = vocFile,
+            durationSec = (nSamples / decoded.sampleRate).coerceAtLeast(1)
+        )
+    }
+
+    private fun processStreamingStft(
+        rawFile: File,
+        nSamples: Int,
+        sampleRate: Int,
+        strength: Float,
+        instFile: File,
+        vocFile: File,
+        onStftProgress: (Int) -> Unit
+    ) {
         val window = FloatArray(N_FFT) { i ->
             (0.5 * (1.0 - cos(2.0 * PI * i / (N_FFT - 1)))).toFloat()
         }
 
-        val freqs = FloatArray(N_FFT / 2 + 1) { k ->
-            k.toFloat() * decoded.sampleRate.toFloat() / N_FFT.toFloat()
-        }
         val bandWeight = FloatArray(N_FFT / 2 + 1) { k ->
-            val f = freqs[k]
+            val f = k.toFloat() * sampleRate.toFloat() / N_FFT.toFloat()
             val lowRamp = ((f - 140f) / 120f).coerceIn(0f, 1f)
             val highRamp = 1f - 0.75f * ((f - 7500f) / 2500f).coerceIn(0f, 1f)
             lowRamp * highRamp
         }
 
-        val pad = N_FFT / 2
-        val paddedLen = nSamples + 2 * pad
-        val nFrames = 1 + (paddedLen - N_FFT) / HOP
-        val outLen = N_FFT + (nFrames - 1) * HOP
+        val cosTable = FloatArray(N_FFT / 2) { k -> cos(2.0 * PI * k / N_FFT).toFloat() }
+        val sinTable = FloatArray(N_FFT / 2) { k -> sin(2.0 * PI * k / N_FFT).toFloat() }
+        val clampedStrength = strength.coerceIn(0f, 1f)
 
-        val instMidOut = FloatArray(outLen)
-        val vocMidOut = FloatArray(outLen)
-        val winSum = FloatArray(outLen)
+        val paddedLen = nSamples + 2 * PAD
+        val nFrames = 1 + (paddedLen - N_FFT) / HOP
+
+        val instRing = FloatArray(RING_SIZE)
+        val vocRing = FloatArray(RING_SIZE)
+        val winRing = FloatArray(RING_SIZE)
+        val sideRing = FloatArray(RING_SIZE)
 
         val mReal = FloatArray(N_FFT)
         val mImag = FloatArray(N_FFT)
@@ -90,94 +141,222 @@ object VocalSeparator {
         val vReal = FloatArray(N_FFT)
         val vImag = FloatArray(N_FFT)
 
-        val clampedStrength = strength.coerceIn(0f, 1f)
-        val cosTable = FloatArray(N_FFT / 2) { k -> cos(2.0 * PI * k / N_FFT).toFloat() }
-        val sinTable = FloatArray(N_FFT / 2) { k -> sin(2.0 * PI * k / N_FFT).toFloat() }
+        val midWin = FloatArray(N_FFT)
+        val sideWin = FloatArray(N_FFT)
+        val ioBuf = ByteArray(HOP * 4)
 
-        for (frameIdx in 0 until nFrames) {
-            val start = frameIdx * HOP
-            for (i in 0 until N_FFT) {
-                val srcIdx = (start + i - pad).coerceIn(0, nSamples - 1)
-                val w = window[i]
-                mReal[i] = mid[srcIdx] * w
-                mImag[i] = 0f
-                sReal[i] = side[srcIdx] * w
-                sImag[i] = 0f
+        var framesReadFromDisk = 0
+        var firstSampleL = 0f
+        var firstSampleR = 0f
+        var lastSampleL = 0f
+        var lastSampleR = 0f
+
+        BufferedInputStream(FileInputStream(rawFile), 65536).use { rawIn ->
+            fun readNextSamplePair(): Pair<Float, Float> {
+                if (framesReadFromDisk >= nSamples) {
+                    return lastSampleL to lastSampleR
+                }
+                val b0 = rawIn.read()
+                val b1 = rawIn.read()
+                val b2 = rawIn.read()
+                val b3 = rawIn.read()
+                if (b3 < 0) return lastSampleL to lastSampleR
+                val lShort = ((b1 shl 8) or (b0 and 0xFF)).toShort()
+                val rShort = ((b3 shl 8) or (b2 and 0xFF)).toShort()
+                val l = lShort / 32768f
+                val r = rShort / 32768f
+                if (framesReadFromDisk == 0) {
+                    firstSampleL = l
+                    firstSampleR = r
+                }
+                lastSampleL = l
+                lastSampleR = r
+                framesReadFromDisk++
+                return l to r
             }
 
-            fft(mReal, mImag, inverse = false, cosTable = cosTable, sinTable = sinTable)
-            fft(sReal, sImag, inverse = false, cosTable = cosTable, sinTable = sinTable)
+            // Prime initial N_FFT window covering padded indices [0 .. N_FFT - 1]
+            // Padded indices [0 .. PAD - 1] clamp to sample 0; [PAD .. N_FFT - 1] are samples [0 .. PAD - 1]
+            val initialSamples = (N_FFT - PAD).coerceAtMost(nSamples)
+            for (i in 0 until initialSamples) {
+                val (l, r) = readNextSamplePair()
+                val idx = PAD + i
+                midWin[idx] = 0.5f * (l + r)
+                sideWin[idx] = 0.5f * (l - r)
+                sideRing[idx and RING_MASK] = sideWin[idx]
+            }
+            for (i in initialSamples until (N_FFT - PAD)) {
+                val idx = PAD + i
+                midWin[idx] = 0.5f * (lastSampleL + lastSampleR)
+                sideWin[idx] = 0.5f * (lastSampleL - lastSampleR)
+            }
+            val firstMid = 0.5f * (firstSampleL + firstSampleR)
+            val firstSide = 0.5f * (firstSampleL - firstSampleR)
+            for (i in 0 until PAD) {
+                midWin[i] = firstMid
+                sideWin[i] = firstSide
+            }
 
-            for (k in 0..N_FFT / 2) {
-                val mr = mReal[k]
-                val mi = mImag[k]
-                val sr = sReal[k]
-                val si = sImag[k]
-                val magM2 = mr * mr + mi * mi
-                val magS2 = sr * sr + si * si
-                val centerRatio = magM2 / (magM2 + magS2 + 1e-10f)
-                val vocalProb = ((centerRatio - 0.45f) / 0.55f).coerceIn(0f, 1f)
-                val midGain = 1f - clampedStrength * bandWeight[k] * vocalProb.pow(1.2f)
-                val vocGain = 1f - midGain
+            val instOut = BufferedOutputStream(FileOutputStream(instFile), 65536)
+            val vocOut = BufferedOutputStream(FileOutputStream(vocFile), 65536)
+            val outChunkInst = ByteBuffer.allocate(4096 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val outChunkVoc = ByteBuffer.allocate(4096 * 4).order(ByteOrder.LITTLE_ENDIAN)
 
-                vReal[k] = mr * vocGain
-                vImag[k] = mi * vocGain
-                mReal[k] = mr * midGain
-                mImag[k] = mi * midGain
+            val placeholderHeader = ByteArray(44)
+            instOut.write(placeholderHeader)
+            vocOut.write(placeholderHeader)
 
-                if (k in 1 until N_FFT / 2) {
-                    val mirror = N_FFT - k
-                    vReal[mirror] = mReal[mirror] * vocGain
-                    vImag[mirror] = mImag[mirror] * vocGain
-                    mReal[mirror] *= midGain
-                    mImag[mirror] *= midGain
+            var writtenSamples = 0
+            var nextFlushP = PAD
+
+            fun flushRange(endExclusive: Int) {
+                val limit = endExclusive.coerceAtMost(PAD + nSamples)
+                while (nextFlushP < limit) {
+                    val slot = nextFlushP and RING_MASK
+                    val norm = if (winRing[slot] > 1e-8f) winRing[slot] else 1f
+                    val iMid = instRing[slot] / norm
+                    val vMid = vocRing[slot] / norm
+                    val sVal = sideRing[slot]
+
+                    instRing[slot] = 0f
+                    vocRing[slot] = 0f
+                    winRing[slot] = 0f
+
+                    val il = ((iMid + sVal).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    val ir = ((iMid - sVal).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    val vm = (vMid.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+
+                    outChunkInst.putShort(il)
+                    outChunkInst.putShort(ir)
+                    outChunkVoc.putShort(vm)
+                    outChunkVoc.putShort(vm)
+
+                    if (!outChunkInst.hasRemaining()) {
+                        instOut.write(outChunkInst.array(), 0, outChunkInst.position())
+                        vocOut.write(outChunkVoc.array(), 0, outChunkVoc.position())
+                        outChunkInst.clear()
+                        outChunkVoc.clear()
+                    }
+                    writtenSamples++
+                    nextFlushP++
                 }
             }
 
-            fft(mReal, mImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
-            fft(vReal, vImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
+            try {
+                for (frameIdx in 0 until nFrames) {
+                    val start = frameIdx * HOP
 
-            for (i in 0 until N_FFT) {
-                val w = window[i]
-                val outPos = start + i
-                instMidOut[outPos] += mReal[i] * w
-                vocMidOut[outPos] += vReal[i] * w
-                winSum[outPos] += w * w
+                    if (frameIdx > 0) {
+                        System.arraycopy(midWin, HOP, midWin, 0, N_FFT - HOP)
+                        System.arraycopy(sideWin, HOP, sideWin, 0, N_FFT - HOP)
+                        val newStartP = start + N_FFT - HOP
+                        for (i in 0 until HOP) {
+                            val p = newStartP + i
+                            val (l, r) = readNextSamplePair()
+                            val m = 0.5f * (l + r)
+                            val s = 0.5f * (l - r)
+                            val dst = N_FFT - HOP + i
+                            midWin[dst] = m
+                            sideWin[dst] = s
+                            if (p in PAD until (PAD + nSamples)) {
+                                sideRing[p and RING_MASK] = s
+                            }
+                        }
+                    }
+
+                    for (i in 0 until N_FFT) {
+                        val w = window[i]
+                        mReal[i] = midWin[i] * w
+                        mImag[i] = 0f
+                        sReal[i] = sideWin[i] * w
+                        sImag[i] = 0f
+                    }
+
+                    fft(mReal, mImag, inverse = false, cosTable = cosTable, sinTable = sinTable)
+                    fft(sReal, sImag, inverse = false, cosTable = cosTable, sinTable = sinTable)
+
+                    for (k in 0..N_FFT / 2) {
+                        val mr = mReal[k]
+                        val mi = mImag[k]
+                        val sr = sReal[k]
+                        val si = sImag[k]
+                        val magM2 = mr * mr + mi * mi
+                        val magS2 = sr * sr + si * si
+                        val centerRatio = magM2 / (magM2 + magS2 + 1e-10f)
+                        val vocalProb = ((centerRatio - 0.45f) / 0.55f).coerceIn(0f, 1f)
+                        val midGain = 1f - clampedStrength * bandWeight[k] * vocalProb.pow(1.2f)
+                        val vocGain = 1f - midGain
+
+                        vReal[k] = mr * vocGain
+                        vImag[k] = mi * vocGain
+                        mReal[k] = mr * midGain
+                        mImag[k] = mi * midGain
+
+                        if (k in 1 until N_FFT / 2) {
+                            val mirror = N_FFT - k
+                            vReal[mirror] = mReal[mirror] * vocGain
+                            vImag[mirror] = mImag[mirror] * vocGain
+                            mReal[mirror] *= midGain
+                            mImag[mirror] *= midGain
+                        }
+                    }
+
+                    fft(mReal, mImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
+                    fft(vReal, vImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
+
+                    for (i in 0 until N_FFT) {
+                        val w = window[i]
+                        val slot = (start + i) and RING_MASK
+                        instRing[slot] += mReal[i] * w
+                        vocRing[slot] += vReal[i] * w
+                        winRing[slot] += w * w
+                    }
+
+                    flushRange((frameIdx + 1) * HOP)
+
+                    if (frameIdx % 25 == 0) {
+                        onStftProgress(((frameIdx.toFloat() / nFrames) * 100f).toInt())
+                    }
+                }
+
+                flushRange(PAD + nSamples)
+
+                if (outChunkInst.position() > 0) {
+                    instOut.write(outChunkInst.array(), 0, outChunkInst.position())
+                    vocOut.write(outChunkVoc.array(), 0, outChunkVoc.position())
+                }
+            } finally {
+                instOut.close()
+                vocOut.close()
             }
 
-            if (frameIdx % 40 == 0) {
-                val pct = 30 + ((frameIdx.toFloat() / nFrames) * 55f).toInt()
-                onProgress(pct, "Removing singer vocals...")
-            }
+            patchWavHeader(instFile, writtenSamples, sampleRate)
+            patchWavHeader(vocFile, writtenSamples, sampleRate)
         }
+    }
 
-        val instLeft = FloatArray(nSamples)
-        val instRight = FloatArray(nSamples)
-        val vocMono = FloatArray(nSamples)
-        for (i in 0 until nSamples) {
-            val idx = i + pad
-            val norm = if (winSum[idx] > 1e-8f) winSum[idx] else 1f
-            val iMid = instMidOut[idx] / norm
-            val sVal = side[i]
-            instLeft[i] = (iMid + sVal).coerceIn(-1f, 1f)
-            instRight[i] = (iMid - sVal).coerceIn(-1f, 1f)
-            vocMono[i] = (vocMidOut[idx] / norm).coerceIn(-1f, 1f)
+    private fun patchWavHeader(file: File, numSamples: Int, sampleRate: Int) {
+        val dataSize = numSamples * 4
+        val byteRate = sampleRate * 4
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt(36 + dataSize)
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1)
+        header.putShort(2)
+        header.putInt(sampleRate)
+        header.putInt(byteRate)
+        header.putShort(4)
+        header.putShort(16)
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(dataSize)
+
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.seek(0)
+            raf.write(header.array())
         }
-
-        onProgress(88, "Saving karaoke track...")
-        val safeBase = baseName.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifEmpty { "song" }
-        val instFile = File(outputDir, "${safeBase}_karaoke.wav")
-        val vocFile = File(outputDir, "${safeBase}_vocals.wav")
-
-        writeStereoWav(instFile, instLeft, instRight, decoded.sampleRate)
-        writeStereoWav(vocFile, vocMono, vocMono, decoded.sampleRate)
-
-        onProgress(100, "Karaoke track ready!")
-        return SeparationResult(
-            instrumentalFile = instFile,
-            vocalsFile = vocFile,
-            durationSec = (nSamples / decoded.sampleRate).coerceAtLeast(1)
-        )
     }
 
     fun saveWavToDownloads(context: Context, sourceFile: File, displayName: String): String {
@@ -214,11 +393,12 @@ object VocalSeparator {
         }
     }
 
-    private fun decodeUriToStereoPcm(
+    private fun decodeUriToRawStereoFile(
         context: Context,
         uri: Uri,
+        rawOutFile: File,
         onDecodeProgress: (Int) -> Unit
-    ): DecodedAudio {
+    ): DecodedFileInfo {
         val extractor = MediaExtractor()
         extractor.setDataSource(context, uri, null)
 
@@ -242,6 +422,11 @@ object VocalSeparator {
         val mime = format.getString(MediaFormat.KEY_MIME)!!
         var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         var channelCount = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        var pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+            format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        } else {
+            AudioFormat.ENCODING_PCM_16BIT
+        }
         val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
             format.getLong(MediaFormat.KEY_DURATION)
         } else {
@@ -253,83 +438,119 @@ object VocalSeparator {
         codec.start()
 
         val bufferInfo = MediaCodec.BufferInfo()
-        val leftList = ArrayList<Float>(1024 * 64)
-        val rightList = ArrayList<Float>(1024 * 64)
+        var totalFrames = 0
         var sawInputEOS = false
         var sawOutputEOS = false
 
-        try {
-            while (!sawOutputEOS) {
-                if (!sawInputEOS) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(
-                                inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            sawInputEOS = true
-                        } else {
-                            val pts = extractor.sampleTime
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
-                            extractor.advance()
-                            if (durationUs > 0L) {
-                                onDecodeProgress(((pts * 100L) / durationUs).toInt().coerceIn(0, 100))
-                            }
-                        }
-                    }
-                }
+        val writeBuf = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
 
-                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val newFmt = codec.outputFormat
-                        if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        }
-                        if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val nShorts = shortBuf.remaining()
-                            val frames = nShorts / channelCount
-                            for (f in 0 until frames) {
-                                val l = shortBuf.get() / 32768f
-                                val r = if (channelCount >= 2) {
-                                    val rVal = shortBuf.get() / 32768f
-                                    for (c in 2 until channelCount) shortBuf.get()
-                                    rVal
-                                } else {
-                                    l
+        BufferedOutputStream(FileOutputStream(rawOutFile), 65536).use { rawOut ->
+            try {
+                while (!sawOutputEOS) {
+                    if (!sawInputEOS) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)!!
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                sawInputEOS = true
+                            } else {
+                                val pts = extractor.sampleTime
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                extractor.advance()
+                                if (durationUs > 0L) {
+                                    onDecodeProgress(((pts * 100L) / durationUs).toInt().coerceIn(0, 100))
                                 }
-                                leftList.add(l)
-                                rightList.add(r)
                             }
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            sawOutputEOS = true
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val newFmt = codec.outputFormat
+                            if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            }
+                            if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            }
+                            if (newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+
+                                if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                    val floatBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                                    val frames = floatBuf.remaining() / channelCount
+                                    for (f in 0 until frames) {
+                                        val l = (floatBuf.get().coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                        val r = if (channelCount >= 2) {
+                                            val rv = (floatBuf.get().coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                                            for (c in 2 until channelCount) floatBuf.get()
+                                            rv
+                                        } else {
+                                            l
+                                        }
+                                        if (writeBuf.remaining() < 4) {
+                                            rawOut.write(writeBuf.array(), 0, writeBuf.position())
+                                            writeBuf.clear()
+                                        }
+                                        writeBuf.putShort(l)
+                                        writeBuf.putShort(r)
+                                        totalFrames++
+                                    }
+                                } else {
+                                    val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                    val frames = shortBuf.remaining() / channelCount
+                                    for (f in 0 until frames) {
+                                        val l = shortBuf.get()
+                                        val r = if (channelCount >= 2) {
+                                            val rv = shortBuf.get()
+                                            for (c in 2 until channelCount) shortBuf.get()
+                                            rv
+                                        } else {
+                                            l
+                                        }
+                                        if (writeBuf.remaining() < 4) {
+                                            rawOut.write(writeBuf.array(), 0, writeBuf.position())
+                                            writeBuf.clear()
+                                        }
+                                        writeBuf.putShort(l)
+                                        writeBuf.putShort(r)
+                                        totalFrames++
+                                    }
+                                }
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                sawOutputEOS = true
+                            }
                         }
                     }
                 }
+                if (writeBuf.position() > 0) {
+                    rawOut.write(writeBuf.array(), 0, writeBuf.position())
+                }
+            } finally {
+                codec.stop()
+                codec.release()
+                extractor.release()
             }
-        } finally {
-            codec.stop()
-            codec.release()
-            extractor.release()
         }
 
-        return DecodedAudio(
-            left = leftList.toFloatArray(),
-            right = rightList.toFloatArray(),
-            sampleRate = sampleRate
+        return DecodedFileInfo(
+            rawFile = rawOutFile,
+            sampleRate = sampleRate,
+            totalFrames = totalFrames
         )
     }
 
@@ -385,52 +606,5 @@ object VocalSeparator {
                 imag[i] *= invN
             }
         }
-    }
-
-    private fun writeStereoWav(
-        file: File,
-        left: FloatArray,
-        right: FloatArray,
-        sampleRate: Int
-    ) {
-        val numSamples = left.size
-        val dataSize = numSamples * 2 * 2
-        val byteRate = sampleRate * 2 * 2
-
-        BufferedOutputStream(FileOutputStream(file), 65536).use { out ->
-            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-            header.put("RIFF".toByteArray(Charsets.US_ASCII))
-            header.putInt(36 + dataSize)
-            header.put("WAVE".toByteArray(Charsets.US_ASCII))
-            header.put("fmt ".toByteArray(Charsets.US_ASCII))
-            header.putInt(16)
-            header.putShort(1) // PCM
-            header.putShort(2) // Stereo
-            header.putInt(sampleRate)
-            header.putInt(byteRate)
-            header.putShort(4) // Block align
-            header.putShort(16) // Bits per sample
-            header.put("data".toByteArray(Charsets.US_ASCII))
-            header.putInt(dataSize)
-            out.write(header.array())
-
-            val chunkFrames = 4096
-            val pcmBuf = ByteBuffer.allocate(chunkFrames * 4).order(ByteOrder.LITTLE_ENDIAN)
-            var idx = 0
-            while (idx < numSamples) {
-                pcmBuf.clear()
-                val end = (idx + chunkFrames).coerceAtMost(numSamples)
-                for (i in idx until end) {
-                    val l = (left[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                    val r = (right[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                    pcmBuf.putShort(l)
-                    pcmBuf.putShort(r)
-                }
-                out.write(pcmBuf.array(), 0, pcmBuf.position())
-                idx = end
-            }
-        }
-        // Ensure size is flushed
-        RandomAccessFile(file, "r").close()
     }
 }

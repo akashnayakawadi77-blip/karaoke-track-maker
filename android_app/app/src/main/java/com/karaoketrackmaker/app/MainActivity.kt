@@ -352,15 +352,17 @@ fun KaraokeAppScreen() {
                                             strength = strength,
                                             outputDir = outDir
                                         ) { pct, msg ->
-                                            progressPct = pct
-                                            progressMsg = msg
+                                            scope.launch(Dispatchers.Main) {
+                                                progressPct = pct
+                                                progressMsg = msg
+                                            }
                                         }
                                     }
                                     result = sepResult
                                     activeTab = StemTab.INSTRUMENTAL
                                     loadStemIntoPlayer(StemTab.INSTRUMENTAL, sepResult, uri, 0, autoPlay = false)
-                                } catch (e: Exception) {
-                                    errorMsg = e.message ?: "Failed to process audio."
+                                } catch (t: Throwable) {
+                                    errorMsg = t.message ?: t::class.java.simpleName
                                 } finally {
                                     isProcessing = false
                                 }
