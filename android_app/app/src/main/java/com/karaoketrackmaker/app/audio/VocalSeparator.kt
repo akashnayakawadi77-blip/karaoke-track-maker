@@ -128,9 +128,16 @@ object VocalSeparator {
 
         val bandWeight = FloatArray(N_FFT / 2 + 1) { k ->
             val f = k.toFloat() * sampleRate.toFloat() / N_FFT.toFloat()
-            val lowRamp = ((f - 140f) / 120f).coerceIn(0f, 1f)
-            val highRamp = 1f - 0.75f * ((f - 7500f) / 2500f).coerceIn(0f, 1f)
+            val lowRamp = ((f - 130f) / 100f).coerceIn(0f, 1f)
+            val highRamp = 1f - 0.60f * ((f - 8500f) / 3500f).coerceIn(0f, 1f)
             lowRamp * highRamp
+        }
+
+        val reverbBandWeight = FloatArray(N_FFT / 2 + 1) { k ->
+            val f = k.toFloat() * sampleRate.toFloat() / N_FFT.toFloat()
+            val low = ((f - 220f) / 130f).coerceIn(0f, 1f)
+            val high = 1f - ((f - 3600f) / 900f).coerceIn(0f, 1f)
+            low * high
         }
 
         val cosTable = FloatArray(N_FFT / 2) { k -> cos(2.0 * PI * k / N_FFT).toFloat() }
@@ -141,9 +148,12 @@ object VocalSeparator {
         val nFrames = 1 + (paddedLen - N_FFT) / HOP
 
         val instRing = FloatArray(RING_SIZE)
+        val instSideRing = FloatArray(RING_SIZE)
         val vocRing = FloatArray(RING_SIZE)
         val winRing = FloatArray(RING_SIZE)
-        val sideRing = FloatArray(RING_SIZE)
+
+        val rawMask = FloatArray(N_FFT / 2 + 1)
+        val smoothedMask = FloatArray(N_FFT / 2 + 1)
 
         val mReal = FloatArray(N_FFT)
         val mImag = FloatArray(N_FFT)
@@ -194,7 +204,6 @@ object VocalSeparator {
                 val idx = PAD + i
                 midWin[idx] = 0.5f * (l + r)
                 sideWin[idx] = 0.5f * (l - r)
-                sideRing[idx and RING_MASK] = sideWin[idx]
             }
             for (i in initialSamples until (N_FFT - PAD)) {
                 val idx = PAD + i
@@ -227,9 +236,10 @@ object VocalSeparator {
                     val norm = if (winRing[slot] > 1e-8f) winRing[slot] else 1f
                     val iMid = instRing[slot] / norm
                     val vMid = vocRing[slot] / norm
-                    val sVal = sideRing[slot]
+                    val sVal = instSideRing[slot] / norm
 
                     instRing[slot] = 0f
+                    instSideRing[slot] = 0f
                     vocRing[slot] = 0f
                     winRing[slot] = 0f
 
@@ -260,18 +270,11 @@ object VocalSeparator {
                     if (frameIdx > 0) {
                         System.arraycopy(midWin, HOP, midWin, 0, N_FFT - HOP)
                         System.arraycopy(sideWin, HOP, sideWin, 0, N_FFT - HOP)
-                        val newStartP = start + N_FFT - HOP
                         for (i in 0 until HOP) {
-                            val p = newStartP + i
                             val (l, r) = readNextSamplePair()
-                            val m = 0.5f * (l + r)
-                            val s = 0.5f * (l - r)
                             val dst = N_FFT - HOP + i
-                            midWin[dst] = m
-                            sideWin[dst] = s
-                            if (p in PAD until (PAD + nSamples)) {
-                                sideRing[p and RING_MASK] = s
-                            }
+                            midWin[dst] = 0.5f * (l + r)
+                            sideWin[dst] = 0.5f * (l - r)
                         }
                     }
 
@@ -293,15 +296,40 @@ object VocalSeparator {
                         val si = sImag[k]
                         val magM2 = mr * mr + mi * mi
                         val magS2 = sr * sr + si * si
-                        val centerRatio = magM2 / (magM2 + magS2 + 1e-10f)
-                        val vocalProb = ((centerRatio - 0.45f) / 0.55f).coerceIn(0f, 1f)
-                        val midGain = 1f - clampedStrength * bandWeight[k] * vocalProb.pow(1.2f)
-                        val vocGain = 1f - midGain
+                        val rho = (magM2 - magS2) / (magM2 + magS2 + 1e-10f)
+                        val t = ((rho - 0.02f) / 0.40f).coerceIn(0f, 1f)
+                        rawMask[k] = t * t * (3f - 2f * t)
+                    }
 
+                    val reverbDuckScale = if (clampedStrength > 0.65f) {
+                        0.38f * ((clampedStrength - 0.65f) / 0.35f)
+                    } else {
+                        0f
+                    }
+
+                    for (k in 0..N_FFT / 2) {
+                        val prev = if (k > 0) rawMask[k - 1] else rawMask[k]
+                        val next = if (k < N_FFT / 2) rawMask[k + 1] else rawMask[k]
+                        val freqSmoothed = 0.25f * prev + 0.50f * rawMask[k] + 0.25f * next
+                        val mask = 0.60f * freqSmoothed + 0.40f * smoothedMask[k]
+                        smoothedMask[k] = mask
+
+                        val midGain = (1f - clampedStrength * bandWeight[k] * mask).coerceIn(0f, 1f)
+                        val vocGain = 1f - midGain
+                        val sideGain = if (mask > 0.35f && reverbDuckScale > 0f) {
+                            (1f - reverbDuckScale * reverbBandWeight[k] * mask).coerceIn(0.45f, 1f)
+                        } else {
+                            1f
+                        }
+
+                        val mr = mReal[k]
+                        val mi = mImag[k]
                         vReal[k] = mr * vocGain
                         vImag[k] = mi * vocGain
                         mReal[k] = mr * midGain
                         mImag[k] = mi * midGain
+                        sReal[k] *= sideGain
+                        sImag[k] *= sideGain
 
                         if (k in 1 until N_FFT / 2) {
                             val mirror = N_FFT - k
@@ -309,16 +337,20 @@ object VocalSeparator {
                             vImag[mirror] = mImag[mirror] * vocGain
                             mReal[mirror] *= midGain
                             mImag[mirror] *= midGain
+                            sReal[mirror] *= sideGain
+                            sImag[mirror] *= sideGain
                         }
                     }
 
                     fft(mReal, mImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
+                    fft(sReal, sImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
                     fft(vReal, vImag, inverse = true, cosTable = cosTable, sinTable = sinTable)
 
                     for (i in 0 until N_FFT) {
                         val w = window[i]
                         val slot = (start + i) and RING_MASK
                         instRing[slot] += mReal[i] * w
+                        instSideRing[slot] += sReal[i] * w
                         vocRing[slot] += vReal[i] * w
                         winRing[slot] += w * w
                     }
@@ -374,7 +406,7 @@ object VocalSeparator {
         return try {
             if (mp3File.exists()) mp3File.delete()
             val args = arrayOf(
-                "-b", "192",
+                "-b", "256",
                 "-q", "2",
                 "--silent",
                 wavFile.absolutePath,

@@ -128,7 +128,7 @@ fun KaraokeAppScreen() {
 
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var selectedName by remember { mutableStateOf<String?>(null) }
-    var strength by remember { mutableFloatStateOf(0.92f) }
+    var strength by remember { mutableFloatStateOf(0.96f) }
 
     var isProcessing by remember { mutableStateOf(false) }
     var progressPct by remember { mutableIntStateOf(0) }
@@ -340,10 +340,32 @@ fun KaraokeAppScreen() {
                                 color = TextPrimary
                             )
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "Gentle" to 0.78f,
+                                "Karaoke Pro" to 0.96f,
+                                "Ultra Cut" to 1.0f
+                            ).forEach { (presetName, presetVal) ->
+                                val isSelected = kotlin.math.abs(strength - presetVal) < 0.015f
+                                FilterChip(
+                                    selected = isSelected,
+                                    enabled = !isProcessing,
+                                    onClick = { strength = presetVal },
+                                    label = { Text(presetName, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = AccentPurple.copy(alpha = 0.25f),
+                                        selectedLabelColor = TextPrimary
+                                    )
+                                )
+                            }
+                        }
                         Slider(
                             value = strength,
                             onValueChange = { strength = it },
-                            valueRange = 0.4f..1.0f,
+                            valueRange = 0.5f..1.0f,
                             enabled = !isProcessing,
                             colors = SliderDefaults.colors(
                                 thumbColor = AccentPurple,
