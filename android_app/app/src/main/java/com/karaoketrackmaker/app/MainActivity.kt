@@ -96,6 +96,11 @@ enum class StemTab(val label: String) {
     VOCALS("Vocals Only")
 }
 
+enum class OutputFormat(val label: String, val mimeType: String) {
+    MP3("MP3", "audio/mpeg"),
+    WAV("WAV", "audio/wav")
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -133,6 +138,7 @@ fun KaraokeAppScreen() {
 
     var result by remember { mutableStateOf<SeparationResult?>(null) }
     var activeTab by remember { mutableStateOf(StemTab.INSTRUMENTAL) }
+    var selectedFormat by remember { mutableStateOf(OutputFormat.MP3) }
 
     var isPlaying by remember { mutableStateOf(false) }
     var currentPosMs by remember { mutableIntStateOf(0) }
@@ -140,12 +146,30 @@ fun KaraokeAppScreen() {
 
     val mediaPlayer = remember { MediaPlayer() }
 
-    fun loadStemIntoPlayer(tab: StemTab, res: SeparationResult, srcUri: Uri?, seekToMs: Int, autoPlay: Boolean) {
+    fun resolveStemFile(tab: StemTab, res: SeparationResult, fmt: OutputFormat): File {
+        val targetTab = if (tab == StemTab.ORIGINAL) StemTab.INSTRUMENTAL else tab
+        return when (targetTab) {
+            StemTab.INSTRUMENTAL -> if (fmt == OutputFormat.MP3 && res.instrumentalMp3 != null) res.instrumentalMp3 else res.instrumentalWav
+            StemTab.VOCALS -> if (fmt == OutputFormat.MP3 && res.vocalsMp3 != null) res.vocalsMp3 else res.vocalsWav
+            StemTab.ORIGINAL -> res.instrumentalWav
+        }
+    }
+
+    fun loadStemIntoPlayer(
+        tab: StemTab,
+        res: SeparationResult,
+        fmt: OutputFormat,
+        srcUri: Uri?,
+        seekToMs: Int,
+        autoPlay: Boolean
+    ) {
         try {
             mediaPlayer.reset()
             when (tab) {
-                StemTab.INSTRUMENTAL -> mediaPlayer.setDataSource(res.instrumentalFile.absolutePath)
-                StemTab.VOCALS -> mediaPlayer.setDataSource(res.vocalsFile.absolutePath)
+                StemTab.INSTRUMENTAL, StemTab.VOCALS -> {
+                    val file = resolveStemFile(tab, res, fmt)
+                    mediaPlayer.setDataSource(file.absolutePath)
+                }
                 StemTab.ORIGINAL -> {
                     if (srcUri != null) {
                         mediaPlayer.setDataSource(context, srcUri)
@@ -356,7 +380,8 @@ fun KaraokeAppScreen() {
                                     }
                                     result = sepResult
                                     activeTab = StemTab.INSTRUMENTAL
-                                    loadStemIntoPlayer(StemTab.INSTRUMENTAL, sepResult, uri, 0, autoPlay = false)
+                                    selectedFormat = if (sepResult.instrumentalMp3 != null) OutputFormat.MP3 else OutputFormat.WAV
+                                    loadStemIntoPlayer(StemTab.INSTRUMENTAL, sepResult, selectedFormat, uri, 0, autoPlay = false)
                                 } catch (t: Throwable) {
                                     errorMsg = t.message ?: t::class.java.simpleName
                                 } finally {
@@ -425,12 +450,42 @@ fun KaraokeAppScreen() {
                         modifier = Modifier.padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            text = "Preview & Save",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            color = TextPrimary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Preview & Save",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                color = TextPrimary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutputFormat.entries.forEach { fmt ->
+                                    val available = fmt == OutputFormat.WAV || res.instrumentalMp3 != null
+                                    FilterChip(
+                                        selected = selectedFormat == fmt,
+                                        enabled = available,
+                                        onClick = {
+                                            if (selectedFormat != fmt && available) {
+                                                val wasPlaying = isPlaying
+                                                val pos = currentPosMs
+                                                selectedFormat = fmt
+                                                if (activeTab != StemTab.ORIGINAL) {
+                                                    loadStemIntoPlayer(activeTab, res, fmt, selectedUri, pos, wasPlaying)
+                                                }
+                                            }
+                                        },
+                                        label = { Text(fmt.label, fontSize = 12.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AccentGreen.copy(alpha = 0.25f),
+                                            selectedLabelColor = TextPrimary
+                                        )
+                                    )
+                                }
+                            }
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -444,7 +499,7 @@ fun KaraokeAppScreen() {
                                             val wasPlaying = isPlaying
                                             val pos = currentPosMs
                                             activeTab = tab
-                                            loadStemIntoPlayer(tab, res, selectedUri, pos, wasPlaying)
+                                            loadStemIntoPlayer(tab, res, selectedFormat, selectedUri, pos, wasPlaying)
                                         }
                                     },
                                     label = {
@@ -510,6 +565,17 @@ fun KaraokeAppScreen() {
                         }
 
                         // Save & Share buttons
+                        val exportFile = resolveStemFile(activeTab, res, selectedFormat)
+                        val exportMime = if (exportFile.extension.equals("mp3", ignoreCase = true)) {
+                            OutputFormat.MP3.mimeType
+                        } else {
+                            OutputFormat.WAV.mimeType
+                        }
+                        val saveLabel = if (activeTab == StemTab.VOCALS) {
+                            "Save Vocals (${selectedFormat.label})"
+                        } else {
+                            "Save Karaoke (${selectedFormat.label})"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -519,10 +585,11 @@ fun KaraokeAppScreen() {
                                     scope.launch {
                                         try {
                                             val savedPath = withContext(Dispatchers.IO) {
-                                                VocalSeparator.saveWavToDownloads(
+                                                VocalSeparator.saveAudioToDownloads(
                                                     context,
-                                                    res.instrumentalFile,
-                                                    res.instrumentalFile.name
+                                                    exportFile,
+                                                    exportFile.name,
+                                                    exportMime
                                                 )
                                             }
                                             savedBanner = "Saved to $savedPath"
@@ -537,7 +604,7 @@ fun KaraokeAppScreen() {
                             ) {
                                 Icon(Icons.Default.Download, contentDescription = null, tint = Color(0xFF042F2E))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Save Karaoke", color = Color(0xFF042F2E), fontWeight = FontWeight.SemiBold)
+                                Text(saveLabel, color = Color(0xFF042F2E), fontWeight = FontWeight.SemiBold, maxLines = 1)
                             }
 
                             OutlinedButton(
@@ -545,14 +612,14 @@ fun KaraokeAppScreen() {
                                     val shareUri = FileProvider.getUriForFile(
                                         context,
                                         "${context.packageName}.fileprovider",
-                                        res.instrumentalFile
+                                        exportFile
                                     )
                                     val intent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "audio/wav"
+                                        type = exportMime
                                         putExtra(Intent.EXTRA_STREAM, shareUri)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
-                                    context.startActivity(Intent.createChooser(intent, "Share Karaoke Track"))
+                                    context.startActivity(Intent.createChooser(intent, "Share ${exportFile.name}"))
                                 },
                                 shape = RoundedCornerShape(10.dp)
                             ) {

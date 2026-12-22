@@ -24,8 +24,10 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 data class SeparationResult(
-    val instrumentalFile: File,
-    val vocalsFile: File,
+    val instrumentalWav: File,
+    val vocalsWav: File,
+    val instrumentalMp3: File?,
+    val vocalsMp3: File?,
     val durationSec: Int
 )
 
@@ -78,6 +80,8 @@ object VocalSeparator {
         val safeBase = baseName.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifEmpty { "song" }
         val instFile = File(outputDir, "${safeBase}_karaoke.wav")
         val vocFile = File(outputDir, "${safeBase}_vocals.wav")
+        val instMp3File = File(outputDir, "${safeBase}_karaoke.mp3")
+        val vocMp3File = File(outputDir, "${safeBase}_vocals.mp3")
 
         try {
             processStreamingStft(
@@ -88,16 +92,23 @@ object VocalSeparator {
                 instFile = instFile,
                 vocFile = vocFile
             ) { pct ->
-                report(30 + (pct * 0.68f).toInt(), "Removing singer vocals...")
+                report(30 + (pct * 0.58f).toInt(), "Removing singer vocals...")
             }
         } finally {
             rawPcmFile.delete()
         }
 
+        report(90, "Encoding MP3 track...")
+        val finalInstMp3 = convertWavToMp3(instFile, instMp3File)
+        report(96, "Encoding vocals MP3...")
+        val finalVocMp3 = convertWavToMp3(vocFile, vocMp3File)
+
         report(100, "Karaoke track ready!")
         return SeparationResult(
-            instrumentalFile = instFile,
-            vocalsFile = vocFile,
+            instrumentalWav = instFile,
+            vocalsWav = vocFile,
+            instrumentalMp3 = finalInstMp3,
+            vocalsMp3 = finalVocMp3,
             durationSec = (nSamples / decoded.sampleRate).coerceAtLeast(1)
         )
     }
@@ -359,14 +370,36 @@ object VocalSeparator {
         }
     }
 
-    fun saveWavToDownloads(context: Context, sourceFile: File, displayName: String): String {
+    private fun convertWavToMp3(wavFile: File, mp3File: File): File? {
+        return try {
+            if (mp3File.exists()) mp3File.delete()
+            val args = arrayOf(
+                "-b", "192",
+                "-q", "2",
+                "--silent",
+                wavFile.absolutePath,
+                mp3File.absolutePath
+            )
+            de.sciss.jump3r.Main().run(args)
+            if (mp3File.exists() && mp3File.length() > 0L) mp3File else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveAudioToDownloads(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        mimeType: String
+    ): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, "audio/wav")
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
                 put(
                     MediaStore.Downloads.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_DOWNLOADS}/KaraokeTrackMaker"
+                    "${Environment.DIRECTORY_DOWNLOADS}/Sangitam"
                 )
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -379,12 +412,12 @@ object VocalSeparator {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            return "Downloads/KaraokeTrackMaker/$displayName"
+            return "Downloads/Sangitam/$displayName"
         } else {
             @Suppress("DEPRECATION")
             val downloadsDir = File(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "KaraokeTrackMaker"
+                "Sangitam"
             )
             downloadsDir.mkdirs()
             val dest = File(downloadsDir, displayName)
