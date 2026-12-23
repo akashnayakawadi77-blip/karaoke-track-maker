@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.karaoketrackmaker.app.audio.MdxNetSeparator
 import com.karaoketrackmaker.app.audio.SeparationResult
 import com.karaoketrackmaker.app.audio.VocalSeparator
 import kotlinx.coroutines.Dispatchers
@@ -128,6 +129,8 @@ fun KaraokeAppScreen() {
 
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
     var selectedName by remember { mutableStateOf<String?>(null) }
+    var useAiMode by remember { mutableStateOf(true) }
+    var aiModelReady by remember { mutableStateOf(MdxNetSeparator.isModelDownloaded(context)) }
     var strength by remember { mutableFloatStateOf(0.96f) }
 
     var isProcessing by remember { mutableStateOf(false) }
@@ -323,7 +326,51 @@ fun KaraokeAppScreen() {
                         }
                     }
 
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Separation Engine",
+                            fontSize = 13.sp,
+                            color = TextMuted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = useAiMode,
+                                enabled = !isProcessing,
+                                onClick = { useAiMode = true },
+                                label = { Text("AI Studio (Best)", fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentPurple.copy(alpha = 0.25f),
+                                    selectedLabelColor = TextPrimary
+                                )
+                            )
+                            FilterChip(
+                                selected = !useAiMode,
+                                enabled = !isProcessing,
+                                onClick = { useAiMode = false },
+                                label = { Text("Fast DSP", fontSize = 12.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentPurple.copy(alpha = 0.25f),
+                                    selectedLabelColor = TextPrimary
+                                )
+                            )
+                        }
+                        if (useAiMode) {
+                            Text(
+                                text = if (aiModelReady) {
+                                    "AI Neural Model ready (100% offline)"
+                                } else {
+                                    "First run downloads 64 MB AI model once (saved offline)"
+                                },
+                                fontSize = 12.sp,
+                                color = if (aiModelReady) Color(0xFF6EE7B7) else TextMuted
+                            )
+                        }
+                    }
+
+                    if (!useAiMode) Column {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
@@ -387,19 +434,34 @@ fun KaraokeAppScreen() {
                                     val baseName = (selectedName ?: "song").substringBeforeLast('.')
                                     val outDir = File(context.cacheDir, "karaoke_output")
                                     val sepResult = withContext(Dispatchers.Default) {
-                                        VocalSeparator.separate(
-                                            context = context,
-                                            sourceUri = uri,
-                                            baseName = baseName,
-                                            strength = strength,
-                                            outputDir = outDir
-                                        ) { pct, msg ->
-                                            scope.launch(Dispatchers.Main) {
-                                                progressPct = pct
-                                                progressMsg = msg
+                                        if (useAiMode) {
+                                            MdxNetSeparator.separateWithAi(
+                                                context = context,
+                                                sourceUri = uri,
+                                                baseName = baseName,
+                                                outputDir = outDir
+                                            ) { pct, msg ->
+                                                scope.launch(Dispatchers.Main) {
+                                                    progressPct = pct
+                                                    progressMsg = msg
+                                                }
+                                            }
+                                        } else {
+                                            VocalSeparator.separate(
+                                                context = context,
+                                                sourceUri = uri,
+                                                baseName = baseName,
+                                                strength = strength,
+                                                outputDir = outDir
+                                            ) { pct, msg ->
+                                                scope.launch(Dispatchers.Main) {
+                                                    progressPct = pct
+                                                    progressMsg = msg
+                                                }
                                             }
                                         }
                                     }
+                                    aiModelReady = MdxNetSeparator.isModelDownloaded(context)
                                     result = sepResult
                                     activeTab = StemTab.INSTRUMENTAL
                                     selectedFormat = if (sepResult.instrumentalMp3 != null) OutputFormat.MP3 else OutputFormat.WAV

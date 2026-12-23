@@ -31,7 +31,7 @@ data class SeparationResult(
     val durationSec: Int
 )
 
-private data class DecodedFileInfo(
+data class DecodedFileInfo(
     val rawFile: File,
     val sampleRate: Int,
     val totalFrames: Int
@@ -401,6 +401,15 @@ object VocalSeparator {
             raf.write(header.array())
         }
     }
+
+    fun convertWavToMp3Public(wavFile: File, mp3File: File): File? = convertWavToMp3(wavFile, mp3File)
+
+    fun decodeUriToRawStereoFilePublic(
+        context: Context,
+        uri: Uri,
+        rawOutFile: File,
+        onDecodeProgress: (Int) -> Unit
+    ): DecodedFileInfo = decodeUriToRawStereoFile(context, uri, rawOutFile, onDecodeProgress)
 
     private fun convertWavToMp3(wavFile: File, mp3File: File): File? {
         return try {

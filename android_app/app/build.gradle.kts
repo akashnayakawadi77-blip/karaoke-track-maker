@@ -11,8 +11,8 @@ android {
         applicationId = "com.karaoketrackmaker.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.4"
+        versionCode = 6
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -49,4 +49,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("de.sciss:jump3r:1.0.5")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }
